@@ -1,3 +1,30 @@
+2026DEC21:
+Changed notes:
+# libs/ap.py -- 三步 AP 配网向导（可直接替换）
+#
+# 平台：MicroPython v1.18-49 (2022-03-25)，01Studio PYCLOCK / ESP32-C3
+#   ESP32-C3 仅支持 2.4 GHz —— 本向导中无 5 GHz 选项。
+#   AP（pyClock）与 STA 保持同时开启（与原代码一致）；
+#   仅在第三步保存 wifi.txt 后才会关闭 AP。
+#
+# 流程：
+#   第一步 WiFi：POST /wifi       -> STA 连接与 DHCP 必须成功，
+#                                    否则停留在当前页面。
+#   第二步 城市：POST /city_check -> 必须在 /data/CityCode.txt（UTF-8 JSON）中
+#                                    精确匹配成功；确认（下一步）或重新输入城市。
+#   第三步 天气：POST /weather    -> 实时探测天气数据源，显示各阶段详细状态；
+#                                    城市可编辑；确认（保存）将写入 wifi.txt
+#                                    并退出 AP 模式。
+#
+# 与 main.py 的约定（保持不变）：wifi.txt 为 JSON 格式，包含键名
+#   SSID、PASSWORD、CITY（CITYCODE 为额外字段，main.py 会忽略）。
+#   main.py 仅在缺少 wifi.txt 时运行 ap.startAP()，且要求 startAP()
+#   返回时 STA 仍保持连接状态。
+#
+# REQUIRE_WEATHER_OK：若为 True，实时天气探测失败时第三步将无法保存。
+#   默认为 False：避免因临时的服务器或 DNS 故障导致用户卡在当前页面；
+#   main.py 会重试获取天气 3 次，且之后每 30 分钟刷新一次。
+
 # pyClock
 由01Studio发起的MicroPython开源天气时钟项目。  
 ![pyController](https://www.01studio.cc/data/picture/pyClock.jpg)
@@ -34,4 +61,4 @@ https://github.com/01studio-lab/micropython/tree/master/ports/esp32/boards/PYCLO
 欢迎参与项目贡献！
 
 ## 联系方式
-jackey@01studio.cc
+Jeffrey.Liu@firewall.tw
