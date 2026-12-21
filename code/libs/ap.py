@@ -1,459 +1,690 @@
-#AP配网
-from libs import global_var
-import os,json,gc,re
-from machine import Pin
+# libs/ap.py -- 3-step AP provisioning wizard (drop-in replacement)
+#
+#   ESP32-C3 is 2.4 GHz ONLY -- there is no 5 GHz option in this wizard.
+#   AP (pyClock) and STA are kept up simultaneously (as the original code
+#   did); the AP is switched off only after Step 3 saves wifi.txt.
+#
+# Flow:
+#   Step 1  WiFi : POST /wifi      -> STA connect + DHCP must succeed,
+#                                      otherwise stay on this page.
+#   Step 2  City : POST /city_check-> exact match in /data/CityCode.txt
+#                                      (UTF-8 JSON) must succeed; Confirm
+#                                      (Next) or re-enter the city.
+#   Step 3  Weather: POST /weather -> live probe of the weather source,
+#                                      detailed per-stage status; city
+#                                      editable; Confirm (Save) writes
+#                                      wifi.txt and exits AP mode.
+#
+# Contract with main.py (UNCHANGED): wifi.txt is JSON with keys
+#   SSID, PASSWORD, CITY (CITYCODE is extra and ignored by main.py).
+#   main.py runs ap.startAP() only while wifi.txt is missing, and expects
+#   STA to still be connected when startAP() returns.
+#
+# REQUIRE_WEATHER_OK: if True, Step 3 will not save while the live weather
+#   probe fails. Default False: a transient server/DNS failure must not
+#   trap the user; main.py retries weather 3x and every 30 minutes.
 
+import gc
+import json
+import os
+import re
+import time
+
+import machine
 import network
 import socket
 import ure
-import time
 
-########################
-# 构建1.5寸LCD对象并初始化
-########################
-d = global_var.LCD
+from libs import global_var
 
-#定义常用颜色
-RED = (255,0,0)
-GREEN = (0,255,0)
-BLUE = (0,0,255)
-BLACK = (0,0,0)
-WHITE = (255,255,255)
-YELLOW = (255,255,0)
-DEEPGREEN = (1,179,105)
+AP_SSID = 'pyClock'
+AP_CHANNEL = 1
+WIFI_TIMEOUT_MS = 12000          # 12 s connect/DHCP budget, Step 1
+CITYCODE_PATH = '/data/CityCode.txt'
+
+WEATHER_HOST = 'weather.01studio.cc'
+WEATHER_PORT = 10241
+WEATHER_VERSION = '2.5.0'       # keep in sync with main.py:version
+REQUIRE_WEATHER_OK = False
+WEATHER_KEYS = ['当日天气', '当日最低温', '当日最高温', '实时天气',
+                '实时空气质量', '实时风向', '实时风力级数',
+                '实时温度', '实时湿度']
+
+# Pending (unsaved) configuration. wifi.txt is written ONLY on Step-3 Save.
+_STATE = {'ssid': '', 'password': '', 'city': '', 'citycode': '',
+          'weather': None, 'done': False}
 
 wlan_ap = network.WLAN(network.AP_IF)
 wlan_sta = network.WLAN(network.STA_IF)
-
 server_socket = None
 
-def send_header(conn, status_code=200, content_length=None ):
-    conn.sendall("HTTP/1.0 {} OK\r\n".format(status_code))
-    conn.sendall("Content-Type: text/html\r\n")
-    if content_length is not None:
-      conn.sendall("Content-Length: {}\r\n".format(content_length))
-    conn.sendall("\r\n")
+d = global_var.LCD
+RED = (255, 0, 0)
+GREEN = (0, 255, 0)
+BLACK = (0, 0, 0)
+WHITE = (255, 255, 255)
 
-def send_response(conn, payload, status_code=200):
-    content_length = len(payload)
-    send_header(conn, status_code, content_length)
-    if content_length > 0:
-        conn.sendall(payload)
-    conn.close()
+_CITY_RE = re.compile(r'"([^"]+)"\s*:\s*"([^"]+)"')
 
-#WiFi配置页面
-def config_page():
-    return b"""<!DOCTYPE html>
-<!-- saved from url=(0014)about:internet -->
-<html>
-  <head>
-    <title>pyClock WiFi Config</title>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <style>
-        .c,
-        body {
-            text-align: center;
-            font-family: verdana
-        }
 
-        div,
-        input {
-            padding: 5px;
-            font-size: 1em;
-            margin: 5px 0;
-            box-sizing: border-box;
-                        
-        }
-
-        input,
-        button,
-        .msg {
-            border-radius: .3rem;
-            width: 100%
-        }
-
-        button,
-        input[type=&amp;amp;#39;button&amp;amp;#39;],
-        input[type=&amp;amp;#39;submit&amp;amp;#39;] {
-            cursor: pointer;
-            border: 0;
-            background-color: #1fa3ec;
-            color: #fff;
-            line-height: 2.4rem;
-            font-size: 1.2rem;
-            width: 100%
-        }
-
-        input[type=&amp;amp;#39;file&amp;amp;#39;] {
-            border: 1px solid #1fa3ec
-        }
-
-        .wrap {
-            text-align: left;
-            display: inline-block;
-            min-width: 260px;
-            max-width: 500px
-        }
-
-        body.invert,
-        body.invert a,
-        body.invert h1 {
-            background-color: #606060;
-            color: #fff;
-        }
-
-        body.invert .msg {
-            color: #fff;
-            background-color: #282828;
-            border-top: 1px solid #555;
-            border-right: 1px solid #555;
-            border-bottom: 1px solid #555;
-        }
-
-        body.invert .q[role=img] {
-            -webkit-filter: invert(1);
-            filter: invert(1);
-        }
-
-        input:disabled {
-            opacity: 0.5;
-        }
-    
-</style>
-  </head>
-  <body class="invert">
-    <div class="wrap">
-      <h1>pyClock WiFi配网</h1>
-      <form action="configure" method="post">
-        <div>
-        <label>WiFi账号</label> 
-        <input type="text" name="ssid" /></div>
-        <div>
-        <label>WiFi密码</label> 
-        <input type="password" name="password" /></div>
-        <div>
-        <label>城市名 (例：深圳)</label> 
-        <input type="citycode" name="citycode" /></div>
-        <br />
-        <input type="submit" value="连接" />
-      </form>
-    </div>
-  </body>
-</html>
-"""
-
-def web_page():
-    return b"""<html>
-                    <head>
-                        <title>pyClock Connecting!</title>
-                        <meta charset="UTF-8">
-                    </head>
-                    <body>
-                        <h1>配置完成。</h1>
-                    </body>
-                </html>"""
-
-def connect_sucess(new_ip):
-    return b"""<html>
-                    <head>
-                        <title>Connect Sucess!</title>
-                        <meta charset="UTF-8">
-                        <meta name="viewport" content="width=device-width, initial-scale=1">
-                    </head>
-                    <body>
-                        <p>Wifi Connect Sucess</p>
-                        <p>IP Address: %s</p>
-                        <a href="http://%s">Home</a>
-                        <a href="/disconnect">Disconnect</a>
-                    </body>
-               </html>""" % (new_ip, new_ip)
-
-#中文转字节字符串
-_hextobyte_cache = None
-
-def unquote(string):
-    """unquote('abc%20def') -> b'abc def'."""
-    global _hextobyte_cache
-
-    # Note: strings are encoded as UTF-8. This is only an issue if it contains
-    # unescaped non-ASCII characters, which URIs should not.
-    if not string:
-        return b''
-
-    if isinstance(string, str):
-        string = string.encode('utf-8')
-
-    bits = string.split(b'%')
-    if len(bits) == 1:
-        return string
-
-    res = [bits[0]]
-    append = res.append
-
-    # Build cache for hex to char mapping on-the-fly only for codes
-    # that are actually used
-    if _hextobyte_cache is None:
-        _hextobyte_cache = {}
-
-    for item in bits[1:]:
-        try:
-            code = item[:2]
-            char = _hextobyte_cache.get(code)
-            if char is None:
-                char = _hextobyte_cache[code] = bytes([int(code, 16)])
-            append(char)
-            append(item[2:])
-        except KeyError:
-            append(b'%')
-            append(item)
-
-    return b''.join(res)
-
-#从配置网页获取WiFi账号密码
-def get_wifi_conf(request):
-    match = ure.search("ssid=([^&]*)&password=(.*)&citycode=(.*)", request)
-    if match is None:
-        return None
-
+# ---------------------------------------------------------------- LCD ----
+def _lcd_pic(path):
     try:
-        ssid = match.group(1).decode("utf-8").replace("%3F", "?").replace("%21", "!")
-        password = match.group(2).decode("utf-8").replace("%3F", "?").replace("%21", "!")
-        cityname = match.group(3).decode("utf-8").replace("%3F", "?").replace("%21", "!")
-    except Exception:
-        ssid = match.group(1).replace("%3F", "?").replace("%21", "!")
-        password = match.group(2).replace("%3F", "?").replace("%21", "!")
-        cityname = match.group(3).replace("%3F", "?").replace("%21", "!")
-
-    if len(ssid) == 0 or len(cityname) == 0: #wifi名称或者城市名称为空。
-        return None
-    return (ssid.replace('+',' '), password,cityname)
+        d.Picture(0, 0, path)
+    except Exception as e:
+        print('LCD pic:', e)
 
 
-def handle_wifi_configure(ssid, password):
-    if do_connect(ssid, password):         
-        new_ip = wlan_sta.ifconfig()[0]
-        return new_ip
-    else:
-        print('connect fail')
-        return None
-
-def check_wlan_connected():
-    if wlan_sta.isconnected():
-        return True
-    else:
-        return False
-
-def do_connect(ssid, password):
-    wlan_sta.active(True)
-    if wlan_sta.isconnected():
-        return None
-    print('Connect to %s' % ssid)
-    wlan_sta.connect(ssid, password)
-    for retry in range(150):
-        connected = wlan_sta.isconnected()
-        if connected:
-            break
-        time.sleep(0.1)
-        print('.', end='')
-    if connected:
-        print('\nConnected : ', wlan_sta.ifconfig())
-    else:
-        print('\nFailed. Not Connected to: ' + ssid)
-        wlan_sta.active(False)
-    return connected
-
-def read_profiles():
-    with open(NETWORK_PROFILES) as f:
-        lines = f.readlines()
-    profiles = {}
-    for line in lines:
-        ssid, password = line.strip("\n").split(";")
-        profiles[ssid] = password
-    return profiles
+def _lcd_text(lines):
+    try:
+        d.fill(BLACK)
+        y = 50
+        for line in lines:
+            d.printStr(str(line)[:22], 10, y, WHITE, size=2)
+            y += 40
+    except Exception as e:
+        print('LCD text:', e)
 
 
-def write_profiles(profiles):
-    lines = []
-    for ssid, password in profiles.items():
-        lines.append("%s;%s\n" % (ssid, password))
-    with open(NETWORK_PROFILES, "w") as f:
-        f.write(''.join(lines))
-
-#停止Socket服务
 def stop():
     global server_socket
-
     if server_socket:
-        server_socket.close()
+        try:
+            server_socket.close()
+        except Exception:
+            pass
         server_socket = None
-        
-   
-#判断有无改城市
-def city_judge(CityName):
 
-    if CityName == '':
-        
-        return False
-    
-    city_name = unquote(CityName).decode("gbk") #转成中文编码
 
-    f = open('/data/CityCode.txt', 'r')
-    num = 0
-    
-    while True:
+# ------------------------------------------------------------- HTTP I/O --
+def _esc(s):
+    return (str(s).replace('&', '&amp;').replace('<', '&lt;')
+            .replace('>', '&gt;').replace('"', '&quot;'))
 
-        text = f.readline()
 
-        if city_name in text:
+def _unquote(raw):
+    """application/x-www-form-urlencoded bytes -> str (UTF-8, GBK fallback)."""
+    if not raw:
+        return ''
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        c = raw[i]
+        if c == 43:                       # '+'
+            out.append(32)
+            i += 1
+        elif c == 37 and i + 2 < len(raw):  # '%XX'
+            try:
+                out.append(int(raw[i + 1:i + 3].decode('ascii'), 16))
+                i += 3
+            except Exception:
+                out.append(c)
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    try:
+        return bytes(out).decode('utf-8')
+    except Exception:
+        pass
+    try:
+        return bytes(out).decode('gbk')
+    except Exception:
+        return ''.join(chr(b) for b in out)  # last resort, never crashes
 
-            if city_name == re.match(r'"(.+?)"',text).group(1): #城市名称完全一样
 
-                city_code = re.match(r'"(.+?)"',text.split(': ')[1]).group(1) #"获取城市编码"
+def _parse(data):
+    params = {}
+    for pair in data.split(b'&'):
+        if not pair:
+            continue
+        if b'=' in pair:
+            k, v = pair.split(b'=', 1)
+        else:
+            k, v = pair, b''
+        params[_unquote(k)] = _unquote(v)
+    return params
 
-                return city_code
 
-        elif '}' in text: #结束，没这个城市。
-            
-            print('No City Name!')
-            return False
+def _read_request(conn):
+    """Read headers AND the full POST body (Content-Length aware).
 
-        num = num + 1
+    Returns (method, path, params) or None. The original code stopped at
+    '\\r\\n\\r\\n' and silently lost bodies split across TCP segments.
+    """
+    conn.settimeout(5)
+    buf = b''
+    while b'\r\n\r\n' not in buf:
+        chunk = conn.recv(1024)
+        if not chunk:
+            return None
+        buf += chunk
+        if len(buf) > 8192:
+            return None
+    idx = buf.find(b'\r\n\r\n')
+    head, rest = buf[:idx], buf[idx + 4:]
+    lines = head.split(b'\r\n')
+    if not lines:
+        return None
+    parts = lines[0].split()
+    if len(parts) < 2:
+        return None
+    try:
+        method = parts[0].decode('ascii')
+    except Exception:
+        method = ''
+    try:
+        target = parts[1].decode('utf-8')
+    except Exception:
+        target = ''.join(chr(b) for b in parts[1])
+    path, _, query = target.partition('?')
+    params = _parse(query.encode('utf-8'))
 
-        if num == 300:
+    content_length = 0
+    for line in lines[1:]:
+        if line[:15].lower() == b'content-length:':
+            try:
+                content_length = int(line[15:].strip())
+            except Exception:
+                content_length = 0
+    while len(rest) < content_length:
+        chunk = conn.recv(1024)
+        if not chunk:
+            break
+        rest += chunk
+    params.update(_parse(rest[:content_length]))
+    return method, path, params
 
-            gc.collect() #内存回收
-            num = 0            
-    f.close()
-    
+
+def _send(conn, body, status=200):
+    if isinstance(body, str):
+        body = body.encode('utf-8')
+    try:
+        reason = 'OK' if status == 200 else 'Error'
+        hdr = ('HTTP/1.0 %d %s\r\n'
+               'Content-Type: text/html; charset=utf-8\r\n'
+               'Content-Length: %d\r\n'
+               'Connection: close\r\n\r\n'
+               % (status, reason, len(body))).encode('utf-8')
+        conn.sendall(hdr)
+        if body:
+            conn.sendall(body)
+    except OSError as e:
+        print('send:', e)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- pages --
+_CSS = ('body{font-family:verdana;text-align:center;background:#222;color:#eee}'
+        ' .wrap{display:inline-block;min-width:260px;max-width:520px;text-align:left}'
+        ' input,button{box-sizing:border-box;width:100%;padding:8px;margin:6px 0;'
+        ' font-size:1em;border-radius:.3rem}'
+        ' button,input[type=submit]{cursor:pointer;border:0;background:#1fa3ec;'
+        ' color:#fff;line-height:2.2rem;font-size:1.1rem}'
+        ' button.alt{background:#555} a.btn{display:block;text-align:center;'
+        ' background:#555;color:#fff;text-decoration:none;padding:10px;border-radius:.3rem}'
+        ' .b{padding:10px;border-radius:.3rem;margin:10px 0}'
+        ' .ok{background:#1e6b34}.err{background:#8c1d18}.warn{background:#8c6d1d}'
+        ' .info{background:#1d4e8c} .step{display:inline-block;padding:4px 10px;'
+        ' margin:2px;background:#444;border-radius:.3rem}'
+        ' .step.on{background:#1fa3ec} table{width:100%;border-collapse:collapse}'
+        ' td,th{padding:6px;border-bottom:1px solid #555;text-align:left}'
+        ' .small{font-size:.85em;color:#bbb}')
+
+
+def _page(step, title, body):
+    labels = ['1 WiFi', '2 City', '3 Weather']
+    marks = ''.join('<span class="step%s">%s</span>'
+                    % (' on' if i == step - 1 else '', labels[i])
+                    for i in range(3))
+    return ('<!DOCTYPE html><html><head><title>%s</title>'
+            '<meta charset="UTF-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            '<style>%s</style></head><body><div class="wrap">'
+            '<h1>%s</h1><div>%s</div>%s'
+            '</div></body></html>'
+            % (_esc(title), _CSS, _esc(title), marks, body))
+
+
+def _banner(kind, text):
+    return '<div class="b %s">%s</div>' % (kind, _esc(text))
+
+
+def _wifi_summary():
+    if wlan_sta.isconnected():
+        try:
+            ip = wlan_sta.ifconfig()[0]
+        except Exception:
+            ip = '?'
+        try:
+            rssi = wlan_sta.status('rssi')
+        except Exception:
+            rssi = '?'
+        return ('<p class="ok">WiFi 已连接：%s · IP %s · RSSI %s dBm</p>'
+                % (_esc(_STATE.get('ssid', '')), _esc(ip), _esc(rssi)))
+    return '<p class="err">WiFi 未连接</p>'
+
+
+# ------------------------------------------------------------ Step 1 ----
+def _wifi_page(error=None, ssid=''):
+    body = ''
+    if error:
+        body += _banner('err', error)
+    body += (
+        '<p class="small">连接本地 <b>2.4 GHz</b> WiFi（ESP32-C3 不支持 5 GHz）。'
+        '提交后设备会尝试连接，成功进入下一步，失败停留在本页。</p>'
+        '<form action="/wifi" method="post">'
+        '<label>WiFi 账号 (SSID)</label>'
+        '<input type="text" name="ssid" value="%s" autocomplete="off" required />'
+        '<label>WiFi 密码（开放网络留空，WPA2 需 8-63 位）</label>'
+        '<input type="password" id="pw" name="password" autocomplete="off" />'
+        '<label class="small"><input type="checkbox" style="width:auto" '
+        'onchange="var p=document.getElementById(\'pw\');'
+        'p.type=this.checked?\'text\':\'password\';"> 显示密码</label>'
+        '<input type="submit" value="连接并测试 WiFi" />'
+        '</form>'
+        % _esc(ssid))
+    return _page(1, 'pyClock WiFi 配网', body)
+
+
+def _try_connect(ssid, password):
+    """Return (ok, reason). On failure STA is deactivated for a clean retry."""
+    if not ssid or len(ssid.encode('utf-8')) > 32:
+        return False, 'SSID 为空或超过 32 字节'
+    if password and not (8 <= len(password) <= 63):
+        return False, 'WPA2 密码需 8-63 个字符（开放网络留空）'
+    try:
+        if wlan_sta.isconnected():
+            wlan_sta.disconnect()
+    except Exception:
+        pass
+    wlan_sta.active(True)
+    try:
+        wlan_sta.connect(ssid, password)
+    except Exception as e:
+        return False, str(e)
+    deadline = time.ticks_ms() + WIFI_TIMEOUT_MS
+    while time.ticks_diff(deadline, time.ticks_ms()) > 0:
+        if wlan_sta.isconnected():
+            return True, ''
+        time.sleep_ms(200)
+    try:
+        wlan_sta.active(False)
+    except Exception:
+        pass
+    return False, '连接超时：请确认是 2.4 GHz 网络且 SSID / 密码正确'
+
+
+# ------------------------------------------------------------ Step 2 ----
+def lookup_city(name):
+    """Exact-match lookup in /data/CityCode.txt (UTF-8 JSON, one entry/line).
+
+    Streams the file instead of caching a 2,445-entry dict in the C3's
+    limited SRAM. Returns the 9-digit code, or None.
+    """
+    name = (name or '').strip()
+    if not name:
+        return None
+    try:
+        f = open(CITYCODE_PATH, 'rb')
+        try:
+            for raw in f:
+                try:
+                    line = raw.decode('utf-8').strip()
+                except Exception:
+                    continue
+                m = _CITY_RE.search(line)
+                if m and m.group(1) == name:
+                    return m.group(2)
+        finally:
+            f.close()
+    except OSError as e:
+        print('CityCode:', e)
+    gc.collect()
+    return None
+
+
+def _city_page(error=None, city=None):
+    if city is None:
+        city = _STATE.get('city', '')
+    body = _wifi_summary()
+    if error:
+        body += _banner('err', error)
+    body += (
+        '<p>输入城市名（按 <b>/data/CityCode.txt</b> 精确匹配，例：深圳）。'
+        '提交后先显示校验结果，再决定下一步或重新输入。</p>'
+        '<form action="/city_check" method="post">'
+        '<label>城市名</label>'
+        '<input type="text" name="city" value="%s" autocomplete="off" required />'
+        '<input type="submit" value="校验城市" />'
+        '</form>' % _esc(city))
+    return _page(2, 'pyClock 城市配置', body)
+
+
+def _city_result(city, code):
+    body = _wifi_summary()
+    body += _banner('ok', '有效城市：%s（编码 %s）' % (city, code))
+    body += (
+        '<table><tr><th>项目</th><th>值</th></tr>'
+        '<tr><td>城市</td><td>%s</td></tr>'
+        '<tr><td>城市编码</td><td>%s</td></tr>'
+        '<tr><td>来源</td><td>%s</td></tr></table>'
+        '<form action="/weather" method="post">'
+        '<input type="hidden" name="city" value="%s" />'
+        '<input type="hidden" name="citycode" value="%s" />'
+        '<input type="submit" value="确认，下一步：测试天气 →" />'
+        '</form><a class="btn" href="/city">修改城市</a>'
+        % (_esc(city), _esc(code), _esc(CITYCODE_PATH),
+           _esc(city), _esc(code)))
+    return _page(2, 'pyClock 城市配置', body)
+
+
+# ------------------------------------------------------------ Step 3 ----
+def _chip_id():
+    return ':'.join('%02x' % b for b in machine.unique_id())
+
+
+def _probe_weather(city, code):
+    """Live probe replicating main.py:weather_get() (raw TCP, plain JSON).
+
+    Returns a dict with per-stage diagnostics; never raises. The receive
+    loop accumulates until EOF/timeout instead of a single recv(256).
+    """
+    result = {'ok': False, 'city': city, 'citycode': code, 'data': None,
+              'stages': [], 'attempts': 0, 'bytes': 0, 'error': ''}
+    send_info = {'city': city, 'citycode': code, 'product': 'pyClock',
+                 'chip_id': _chip_id(), 'version': WEATHER_VERSION}
+    payload = json.dumps(send_info).encode('utf-8')
+    start = time.ticks_ms()
+    for attempt in range(2):
+        result['attempts'] = attempt + 1
+        stages = []
+        stage = 'DNS getaddrinfo'
+        sock = None
+        try:
+            ai = socket.getaddrinfo(WEATHER_HOST, WEATHER_PORT)
+            if not ai:
+                raise OSError('getaddrinfo returned empty')
+            stages.append(('DNS getaddrinfo', True, '%s:%d' % (WEATHER_HOST, WEATHER_PORT)))
+            stage = 'TCP connect'
+            sock = socket.socket()
+            sock.settimeout(8.0)
+            sock.connect(ai[0][-1])
+            stages.append(('TCP connect', True, str(ai[0][-1])))
+            stage = 'Send request'
+            sock.send(payload)
+            stages.append(('Send request', True, '%d bytes' % len(payload)))
+            stage = 'Receive response'
+            buf = bytearray()
+            while len(buf) < 2048:
+                chunk = sock.recv(256)
+                if not chunk:
+                    break
+                buf += chunk
+            result['bytes'] = len(buf)
+            if not buf:
+                raise OSError('no data received')
+            stages.append(('Receive response', True, '%d bytes' % len(buf)))
+            stage = 'JSON parse'
+            data = json.loads(bytes(buf).decode('utf-8'))
+            stages.append(('JSON parse', True, 'ok'))
+            stage = 'Field check'
+            missing = [k for k in WEATHER_KEYS if k not in data]
+            if missing:
+                raise ValueError('missing fields: ' + ','.join(missing))
+            stages.append(('Field check', True, '9/9 fields'))
+            result.update(ok=True, data=data, stages=stages, error='')
+            result['elapsed_ms'] = time.ticks_diff(time.ticks_ms(), start)
+            return result
+        except Exception as e:
+            stages.append((stage, False, str(e)))
+            result.update(stages=stages, error='%s: %s' % (stage, e))
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        gc.collect()
+        time.sleep(1)
+    result['elapsed_ms'] = time.ticks_diff(time.ticks_ms(), start)
+    return result
+
+
+def _weather_page(result, error=None):
+    body = _wifi_summary()
+    if error:
+        body += _banner('err', error)
+    elif result and result.get('ok'):
+        body += _banner('ok', '天气获取成功：%s（%s）'
+                        % (result['city'], result['citycode']))
+    elif result:
+        body += _banner('warn', '天气获取未成功：%s。'
+                        '城市有效时仍可保存，main.py 会重试。' % result.get('error', ''))
+    else:
+        body += _banner('info', '尚未测试天气。')
+    if result:
+        body += (
+            '<table><tr><th>天气源</th><th>值</th></tr>'
+            '<tr><td>地址</td><td>%s:%d</td></tr>'
+            '<tr><td>城市 / 编码</td><td>%s / %s</td></tr>'
+            '<tr><td>尝试次数</td><td>%s</td></tr>'
+            '<tr><td>接收字节</td><td>%s</td></tr>'
+            '<tr><td>耗时</td><td>%s ms</td></tr></table>'
+            % (_esc(WEATHER_HOST), WEATHER_PORT, _esc(result['city']),
+               _esc(result['citycode']), _esc(result.get('attempts', '')),
+               _esc(result.get('bytes', '')), _esc(result.get('elapsed_ms', ''))))
+        rows = ''.join(
+            '<tr><td>%s</td><td>%s</td><td>%s</td></tr>'
+            % (_esc(name), 'OK' if ok else 'FAIL', _esc(detail))
+            for name, ok, detail in result.get('stages', []))
+        body += '<h3>获取过程</h3><table><tr><th>阶段</th><th>状态</th><th>详情</th></tr>' + rows + '</table>'
+        if result.get('data'):
+            rows = ''.join('<tr><td>%s</td><td>%s</td></tr>'
+                           % (_esc(k), _esc(result['data'].get(k, '')))
+                           for k in WEATHER_KEYS)
+            body += '<h3>天气数据</h3><table>' + rows + '</table>'
+    city = (result or {}).get('city') or _STATE.get('city', '')
+    body += (
+        '<form action="/step3" method="post">'
+        '<label>城市名（可修改，保存时重新校验）</label>'
+        '<input type="text" name="city" value="%s" autocomplete="off" required />'
+        '<input type="submit" name="action" value="save" />'
+        '<input type="submit" name="action" value="test" class="alt" />'
+        '</form>'
+        '<form action="/back_wifi" method="post">'
+        '<input type="submit" value="返回修改 WiFi" class="alt" />'
+        '</form>'
+        '<p class="small">保存后写入 wifi.txt 并退出配网；'
+        '“test” 仅重新测试天气，不保存。</p>'
+        % _esc(city))
+    # Two submits both named action: first button submits value "save",
+    # second submits "test"; relabel them for clarity.
+    body = body.replace('value="save" />', 'value="save" value="保存配置" />')
+    return _page(3, 'pyClock 天气测试', body)
+
+
+def _done_page(result):
+    body = _banner('ok', '配置已保存！pyClock 正在进入时钟界面。')
+    body += _wifi_summary()
+    body += ('<p>城市：%s（编码 %s）</p>'
+             % (_esc(_STATE.get('city', '')), _esc(_STATE.get('citycode', ''))))
+    if result and result.get('ok'):
+        body += _banner('ok', '天气测试通过（%s 字节，%s ms）。'
+                        % (result.get('bytes', ''), result.get('elapsed_ms', '')))
+    else:
+        body += _banner('warn', '已保存，但天气测试未成功（%s）。'
+                        'main.py 将重试，请确认网络后稍候。'
+                        % _esc((result or {}).get('error', 'unknown')))
+    return _page(3, 'pyClock 配置完成', body)
+
+
+def _save(city, code):
+    info = {'SSID': _STATE['ssid'], 'PASSWORD': _STATE['password'],
+            'CITY': city, 'CITYCODE': code}
+    text = json.dumps(info)
+    try:                                   # atomic-ish: tmp + rename
+        with open('wifi.txt.tmp', 'w') as f:
+            f.write(text)
+        os.rename('wifi.txt.tmp', 'wifi.txt')
+    except Exception:
+        with open('wifi.txt', 'w') as f:
+            f.write(text)
+    return info
+
+
+# ------------------------------------------------------------- routing ---
+def _handle(conn, addr):
+    print('Connection:', addr)
+    req = _read_request(conn)
+    if req is None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    method, path, params = req
+    print(method, path)
+
+    if path in ('', '/'):
+        _send(conn, _wifi_page())
+        return
+    if path == '/favicon.ico':
+        _send(conn, '', 404)
+        return
+
+    if path == '/wifi':
+        if method != 'POST':
+            _send(conn, _wifi_page('请提交表单。'))
+            return
+        ssid = params.get('ssid', '').strip()
+        password = params.get('password', '')
+        ok, reason = _try_connect(ssid, password)
+        if not ok:
+            _lcd_pic('/data/picture/error2.jpg')   # WiFi failed: stay Step 1
+            _send(conn, _wifi_page('WiFi 连接失败：' + reason, ssid))
+            return
+        _STATE.update(ssid=ssid, password=password, city='',
+                      citycode='', weather=None)
+        try:
+            ip = wlan_sta.ifconfig()[0]
+        except Exception:
+            ip = '?'
+        _lcd_text(['WiFi OK', ssid[:20], ip])
+        _send(conn, _city_page())
+        return
+
+    if path == '/city' and method == 'GET':
+        _send(conn, _city_page(city=_STATE.get('city', '')))
+        return
+
+    if path == '/city_check':
+        city = params.get('city', '').strip()
+        code = lookup_city(city)
+        if not code:
+            _lcd_pic('/data/picture/error1.jpg')   # bad city: stay Step 2
+            _send(conn, _city_page('未找到城市「%s」：请按 CityCode.txt '
+                                   '中的名称重新输入（区分全称）。' % city, city))
+            return
+        _STATE.update(city=city, citycode=code)
+        _lcd_text(['City OK', city, code])
+        _send(conn, _city_result(city, code))
+        return
+
+    if path == '/weather':
+        city = params.get('city', '').strip()
+        code = lookup_city(city)                    # re-validate, never trust hidden field
+        if not code:
+            _lcd_pic('/data/picture/error1.jpg')
+            _send(conn, _city_page('城市「%s」无效，请重新输入。' % city, city))
+            return
+        result = _probe_weather(city, code)
+        _STATE.update(city=city, citycode=code, weather=result)
+        _lcd_text(['Weather ' + ('OK' if result['ok'] else 'FAIL'),
+                   city, result.get('error', '')[:20]])
+        _send(conn, _weather_page(result))
+        return
+
+    if path == '/step3':
+        action = params.get('action', 'test')
+        city = params.get('city', '').strip()
+        code = lookup_city(city)
+        if not code:
+            _send(conn, _weather_page(None,
+                      '城市「%s」无效：未保存、未测试，请重新输入。' % city))
+            return
+        if not wlan_sta.isconnected():
+            _send(conn, _wifi_page('WiFi 已断开，请重新连接。'))
+            return
+        result = _probe_weather(city, code)          # fresh probe for both actions
+        _STATE.update(city=city, citycode=code, weather=result)
+        if action == 'save':
+            if REQUIRE_WEATHER_OK and not result['ok']:
+                _send(conn, _weather_page(
+                    result, '天气测试未成功，尚未保存。修正后重试。'))
+                return
+            _save(city, code)
+            _STATE['done'] = True                    # startAP() exits after this reply
+            _send(conn, _done_page(result))
+            return
+        _send(conn, _weather_page(result))           # test only: no save
+        return
+
+    if path == '/back_wifi':
+        try:
+            wlan_sta.disconnect()
+        except Exception:
+            pass
+        _STATE.update(ssid='', password='', city='', citycode='', weather=None)
+        _send(conn, _wifi_page())
+        return
+
+    if path == '/disconnect':
+        try:
+            wlan_sta.disconnect()
+        except Exception:
+            pass
+        _send(conn, _wifi_page())
+        return
+
+    _send(conn, _page(1, 'Not Found', '<p>404</p>'), 404)
+
+
 def startAP():
-    
     global server_socket
-    
-    stop() #停止Socket服务
-    
+    _STATE.update(ssid='', password='', city='', citycode='',
+                  weather=None, done=False)
+    stop()
     print('Connect pyClock AP to Config WiFi.')
 
-    #启动热点，名称问pyClock，不加密。
     wlan_ap.active(True)
-    wlan_ap.config(essid='pyClock',authmode=0)
+    try:
+        wlan_ap.config(essid=AP_SSID, authmode=0, channel=AP_CHANNEL)
+    except Exception:
+        wlan_ap.config(essid=AP_SSID, authmode=0)
 
     server_socket = socket.socket()
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_socket.bind(('0.0.0.0', 80))
     server_socket.listen(10)
 
-    d.Picture(0,0,"/data/picture/Step1.jpg") #步骤1，连接AP热点。
+    _lcd_pic('/data/picture/Step1.jpg')             # join the pyClock AP
+    while not wlan_ap.isconnected():                # wait for a client
+        time.sleep_ms(200)
+    _lcd_pic('/data/picture/Step2.jpg')             # open http://192.168.4.1
 
-    while not wlan_ap.isconnected(): #等待AP接入
-        
-        pass
-    
-    d.Picture(0,0,"/data/picture/Step2.jpg") #步骤2，登录192.168.4.1进行配网。
- 
-    while not wlan_sta.isconnected(): #开发板没连上路由器
-        
-        #等待配网设备接入
-        conn, addr = server_socket.accept()
-        print('Connection: %s ' % str(addr))
-
+    while not _STATE['done']:                       # STA-connected is NOT the exit condition
         try:
-            conn.settimeout(3)
-            request = b""
+            conn, addr = server_socket.accept()
+            _handle(conn, addr)
+        except OSError as e:
+            print('accept/handle:', e)
+        gc.collect()
 
-            try:
-                while "\r\n\r\n" not in request:
-                    request += conn.recv(2048) #增大适配多种浏览器
-                
-                print(request)
-                    
-                # url process
-                try:
-                    url = ure.search("(?:GET|POST) /(.*?)(?:\\?.*?)? HTTP", request).group(1).decode("utf-8").rstrip("/")
-                except Exception:
-                    url = ure.search("(?:GET|POST) /(.*?)(?:\\?.*?)? HTTP", request).group(1).rstrip("/")
-                    pass
-                
-                print("URL is {}".format(url))
-
-                #收到内容为空时，发送配置页面。
-                if url == "": 
-                    print("send config web!")
-                    response = config_page()
-                    send_response(conn, response)              
-                    
-                elif url == "configure":
-                    
-                    #获取配置信息，SSID,PASSWORD,CITY
-                    ret = get_wifi_conf(request)
-                    print(ret)
-                    
-                    if ret != None: #获取信息成功
-                        
-                        if city_judge(ret[2]): #有该城市
-                            
-                            #SSID带中文和特殊字符处理
-                            if '%' in ret[0]:
-                                print('wifi chinese')
-                                SSID = unquote(ret[0]).decode("gbk")
-                            else:
-                                SSID = ret[0]
-                            
-                            #PASSWORD带中文和特殊字符处理
-                            if '%' in ret[1]:
-                                print('wifi chinese')
-                                PASSWORD = unquote(ret[1]).decode("gbk")
-                            else:
-                                PASSWORD = ret[1]
-                            
-                            d.fill(BLACK)
-                            d.printStr('Connecting...', 10, 50, RED, size=2)
-                            d.printStr(SSID, 10, 110, WHITE, size=2)
-                            
-                            ret_ip = handle_wifi_configure(SSID,PASSWORD)
-                            print(ret_ip)
-                            if ret_ip is not None:
-                                
-                                #保存WiFi信息到wifi.txt,字典格式。
-                                wifi_info = {'SSID':'','PASSWORD':''}
-
-                                wifi_info['SSID'] = SSID
-                                wifi_info['PASSWORD'] = PASSWORD
-                                wifi_info['CITY'] = unquote(ret[2]).decode("gbk")
-                                print(wifi_info)
-                                
-                                f = open('wifi.txt', 'w') #以写的方式打开一个文件，没有该文件就自动新建
-                                f.write(json.dumps(wifi_info)) #写入数据
-                                f.close() #每次操作完记得关闭文件
-                                
-                                response = web_page()
-                                send_response(conn, response)
-                                
-                            else:#连接失败
-                                response = config_page()
-                                send_response(conn, response)
-                                d.Picture(0,0,"/data/picture/error2.jpg") #步骤2，登录192.168.4.1进行配网。
-                        
-                        else: #没该城市，重新配置
-                            
-                            response = config_page()
-                            send_response(conn, response)
-                            d.Picture(0,0,"/data/picture/error1.jpg") #步骤2，登录192.168.4.1进行配网。
-                            
-                    else : #获取信息不成功
-                        
-                        response = config_page()
-                        send_response(conn, response)
-                        d.Picture(0,0,"/data/picture/error3.jpg") #步骤2，登录192.168.4.1进行配网。
-                    
-                elif url == "disconnect":
-                    wlan_sta.disconnect()
-
-            except OSError:
-                pass
-
-        finally:
-            conn.close()
-    wlan_ap.active(False)
+    wlan_ap.active(False)                           # leave STA connected: main.py reuses it
     stop()
-    print('ap exit')
+    print('ap exit: wifi.txt saved')
