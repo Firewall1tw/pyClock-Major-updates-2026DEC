@@ -36,6 +36,8 @@ ui：UI主题库
 
 
 ## 版本说明
+2025-12-21 v2.6
+1、Update setup guide, allowing changing City while get first view of weather status and re-configure wifi and city.
 
 2025-7-3 v2.5
 1、天气信息改为从01科技(01Studio)城市天气服务器获取;
