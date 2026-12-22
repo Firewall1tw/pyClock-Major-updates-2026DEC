@@ -27,15 +27,22 @@ Step 2 Allows selecting a weather data source 可自由选择天气数据源<br>
     </td>
   </tr>
 </table>
-
-
 <br>
 Step 3<br>
-<img width="312" height="1139" alt="IMG_1678" src="https://github.com/user-attachments/assets/5b6b4682-b57f-4c8e-903a-d57267858531" />
-
+<table>
+  <tr>
+    <td valign="top">
+     <img width="312" height="1139" alt="IMG_1678" src="https://github.com/user-attachments/assets/5b6b4682-b57f-4c8e-903a-d57267858531" /> 
+    </td>
+    <td valign="top">
+     <img width="327" height="299" alt="IMG_1678" src="https://github.com/user-attachments/assets/e95df231-63aa-4019-bbf1-930dd595f87c" /><br>
+    <img width="256" height="241" alt="IMG_1679" src="https://github.com/user-attachments/assets/00368aa6-72d5-4b94-b02c-0c28570a201a" />
+    </td>
+  </tr>
+</table>
+<br>
 <br>
 2026DEC21:<br>
-<br>
 <br>
 #Changed notes:<br>
 平台：MicroPython v1.18-49 (2022-03-25)，01Studio PYCLOCK / ESP32-C3<br>
