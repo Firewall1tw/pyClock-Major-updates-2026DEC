@@ -36,7 +36,13 @@ ui：UI主题库
 
 
 ## 版本说明
-2025-12-21 v2.6
+2025-12-22 v2.6
+1、Split into 3 setup:
+   Wi-Fi
+   Confirmed Wi-Fi ok, City and ch0ose weather data source.
+   Display weather data for city, have option to reset everything including getting another City weather or reset everything. 
+
+2025-12-21 v2.5.1
 1、Update setup guide, allowing changing City while get first view of weather status and re-configure wifi and city.
 
 2025-7-3 v2.5
