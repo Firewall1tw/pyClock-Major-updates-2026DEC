@@ -1,3 +1,9 @@
+2026DEC22:
+Major change:
+  a. Added supporting international city.
+  b. Option to choose from free weather data source Open-Meteo or weather.01studio.cc
+  c. Split config into 3 step for easy checking and reset.
+
 2026DEC21:
 Changed notes:
 libs/ap.py -- 三步 AP 配网向导（可直接替换）
