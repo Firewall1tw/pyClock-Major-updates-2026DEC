@@ -1,12 +1,12 @@
 2026DEC22:
-Major change:
-  a. Added supporting international city.
-  b. Option to choose from free weather data source Open-Meteo or weather.01studio.cc
-  c. Split config into 3 step for easy checking and reset.
+#Major change:
+● Added supporting international city.
+● Option to choose from free weather data source Open-Meteo or weather.01studio.cc
+● Split config into 3 step for easy checking and reset.
 
 2026DEC21:
-Changed notes:
-libs/ap.py -- 三步 AP 配网向导（可直接替换）
+#Changed notes:
+●libs/ap.py -- 三步 AP 配网向导（可直接替换）
 
 平台：MicroPython v1.18-49 (2022-03-25)，01Studio PYCLOCK / ESP32-C3
 ESP32-C3 仅支持 2.4 GHz —— 本向导中无 5 GHz 选项。
